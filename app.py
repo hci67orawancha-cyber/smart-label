@@ -243,7 +243,7 @@ def make_client(api_key):
 
 
 def _err_kind(e) -> str:
-    """แยกชนิดข้อผิดพลาด: quota (429) / busy (5xx) / notfound (404) / other"""
+    """แยกชนิดข้อผิดพลาด: quota (429) / busy (5xx) / notfound (404) / invalid (400) / other"""
     msg = str(e)
     code = getattr(e, "code", None)
     if code == 429 or "429" in msg or "RESOURCE_EXHAUSTED" in msg:
@@ -254,16 +254,24 @@ def _err_kind(e) -> str:
         return "busy"
     if code == 404 or "404" in msg or "NOT_FOUND" in msg:
         return "notfound"
+    if code == 400 or "INVALID_ARGUMENT" in msg:
+        return "invalid"
     return "other"
 
 
 def generate_with_retry(client, prompt, image):
     """เรียก Gemini โดยรอไม่เกิน MAX_WAIT_SECONDS รวม
     - Google ยุ่ง (503): รอแล้วลองซ้ำ (1, 2, 3 วินาที) ถ้ายังไม่ได้ไปรุ่นสำรอง
-    - โควตารุ่นนั้นหมด (429) หรือไม่มีรุ่นนั้น (404): ข้ามไปรุ่นถัดไปทันที"""
+    - โควตารุ่นนั้นหมด (429) หรือไม่มีรุ่นนั้น (404): ข้ามไปรุ่นถัดไปทันที
+    - ค่าที่ส่งไม่รองรับ (400): ลองใหม่แบบไม่ตั้งค่า thinking ถ้ายังไม่ได้ ข้ามไปรุ่นถัดไป"""
     fast_config = types.GenerateContentConfig(
         thinking_config=types.ThinkingConfig(thinking_budget=0),  # ปิดการคิด = เร็วขึ้นมาก
         max_output_tokens=600,
+        temperature=0.2,
+    )
+    # แบบเรียบง่ายที่สุด ใช้เมื่อรุ่นนั้นไม่รับ thinking_budget (เผื่อ token ให้โมเดลคิดด้วย)
+    plain_config = types.GenerateContentConfig(
+        max_output_tokens=2000,
         temperature=0.2,
     )
     deadline = time.time() + MAX_WAIT_SECONDS
@@ -289,9 +297,11 @@ def generate_with_retry(client, prompt, image):
                     continue
                 if kind in ("quota", "notfound"):
                     break  # ไปรุ่นถัดไป
-                if "thinking" in str(e).lower() and config is fast_config:
-                    config = types.GenerateContentConfig(max_output_tokens=600, temperature=0.2)
-                    continue
+                if kind == "invalid":
+                    if config is fast_config:
+                        config = plain_config  # ลองรุ่นเดิมอีกรอบแบบไม่ปิด thinking
+                        continue
+                    break  # ยังไม่ได้อีก ไปรุ่นถัดไป
                 raise
         if time.time() >= deadline:
             break
